@@ -94,9 +94,13 @@ For SC15 / SC09 series servos:
 | `uv run python examples/scscl/wheel.py` | Continuous rotation (wheel/PWM) mode |
 | `uv run python examples/scscl/change_id.py` | Unlock EPROM and change a servo's ID |
 
-### 4. ESP32-S3 Single-Pin USB Bridge (`examples/esp32_s3/`)
+### 4. ESP32-S3 / XIAO ESP32C3 Single-Pin USB Bridge (`examples/esp32_s3/` & `examples/xiao_esp32c3/`)
 
-Flash [examples/esp32_s3/st3215_esp32s3/st3215_esp32s3.ino](examples/esp32_s3/st3215_esp32s3/st3215_esp32s3.ino) onto an **ESP32-S3 N16R8** (wiring: `GPIO 17` → ST3215 `S`, common `GND`, external `12V` PSU to `V`), set `ESP32_PORT=/dev/cu.usbmodemXXXX` in `.env` (or pass `--port`), then control servos from your Mac terminal or Arduino Serial Monitor (`115200` baud):
+Flash the sketch for your board:
+- **ESP32-S3 N16R8:** [examples/esp32_s3/st3215_esp32s3/st3215_esp32s3.ino](examples/esp32_s3/st3215_esp32s3/st3215_esp32s3.ino) — wire `GPIO 17` → ST3215 `S`, common `GND`, external `12V` PSU → `V`.
+- **Seeed Studio XIAO ESP32C3:** [examples/xiao_esp32c3/st3215_xiao_esp32c3/st3215_xiao_esp32c3.ino](examples/xiao_esp32c3/st3215_xiao_esp32c3/st3215_xiao_esp32c3.ino) — wire **`D6` (`TX` / `GPIO 21`)** → ST3215 `S`, common `GND`, external `12V` PSU → `V`.
+
+Both boards speak the exact same USB protocol. Set `ESP32_PORT=/dev/cu.usbmodemXXXX` in `.env` (or pass `--port`), then control servos from your Mac terminal or Arduino Serial Monitor (`115200` baud):
 
 | Command | Description |
 | --- | --- |
