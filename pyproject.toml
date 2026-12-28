@@ -1,0 +1,23 @@
+[project]
+name = "stservo-python"
+version = "0.1.0"
+description = "Python SDK for Feetech/Waveshare ST3215 (STS/SMS/SCSCL) serial bus servos"
+readme = "README.md"
+authors = [
+    { name = "Kam Ho", email = "71874669+Leung-Kam-Ho@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "pyserial==3.5",
+]
+
+[project.scripts]
+stservo-python = "stservo_python:main"
+list-ports = "stservo_python:main"
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = ["scservo_sdk", "STservo_sdk", "stservo_python"]
