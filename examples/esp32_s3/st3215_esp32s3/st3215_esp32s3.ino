@@ -14,18 +14,19 @@
  *   USB CDC On Boot: "Enabled" (when using the left/native USB port; optional on right COM port)
  *   Serial Monitor: 115200 baud, Newline / Both NL & CR
  *
- * USB Serial Commands (centered degrees: -180..+180 where 0 deg = step 2048):
- *   help                                 - Show commands
- *   scan [start] [end]                   - Scan servo IDs (default 0..20)
- *   ping <id>                            - Ping servo and print model number
- *   id <old_id> <new_id>                 - Change servo ID (unlocks & re-locks EPROM)
- *   move <id> <deg> [speed] [acc]        - Move servo to angle (-180..+180)
- *   pos <id> <step> [speed] [acc]        - Move servo to raw step (0..4095)
- *   sync <id1,id2,...> <deg> [spd] [acc] - Move multiple servos together to angle
- *   read <id>                            - Read pos, deg, speed, load, V, temp, mA
- *   torque <id> <0|1>                    - Disable (0) or enable (1) torque
- *   zero <id>                            - Set current shaft position as 0 deg (step 2048)
- *   baud <rate>                          - Change servo bus baud rate (default 1000000)
+ * USB Serial Commands (centered degrees: -180..+180 where 0 deg = step 2048; speed=0/acc=0 = max):
+ *   help                                        - Show commands
+ *   scan [start] [end]                          - Scan servo IDs (default 0..20)
+ *   ping <id>                                   - Ping servo and print model number
+ *   id <old_id> <new_id>                        - Change servo ID (unlocks & re-locks EPROM)
+ *   move <id> <deg> [speed] [acc]               - Move servo to angle (-180..+180)
+ *   pos <id> <step> [speed] [acc]               - Move servo to raw step (0..4095)
+ *   sync <id:deg> [id:deg ...] [speed] [acc]    - Move servos to per-ID angles in one packet
+ *   sync <id1,id2,...> <deg> [speed] [acc]      - Move servos to same angle in one packet
+ *   read <id[,id2,...]>                         - Read live telemetry for one or more IDs
+ *   torque <id> <0|1>                           - Disable (0) or enable (1) torque
+ *   zero <id>                                   - Set current shaft position as 0 deg (step 2048)
+ *   baud <rate>                                 - Change servo bus baud rate (default 1000000)
  */
 
 #include <Arduino.h>
@@ -55,7 +56,7 @@ static constexpr uint8_t REG_ACC           = 41;
 static constexpr uint8_t REG_LOCK          = 55;
 static constexpr uint8_t REG_PRESENT_POS   = 56; // 56..70 = 15 bytes
 
-static char cmdBuf[160];
+static char cmdBuf[256];
 static size_t cmdLen = 0;
 
 // -------------------- Low-Level Single-Pin UART1 --------------------
@@ -92,7 +93,7 @@ uint8_t calcChecksum(const uint8_t* pkt, size_t len) {
   return static_cast<uint8_t>(~sum & 0xFF);
 }
 
-void txPacket(const uint8_t* pkt, size_t len) {
+void txPacket(const uint8_t* pkt, size_t len, bool expectReply = true) {
   uart_flush_input(SERVO_UART);
 
   // Enable push-pull TX driver for the duration of the packet, then immediately tri-state
@@ -100,6 +101,12 @@ void txPacket(const uint8_t* pkt, size_t len) {
   uart_write_bytes(SERVO_UART, reinterpret_cast<const char*>(pkt), len);
   uart_wait_tx_done(SERVO_UART, pdMS_TO_TICKS(10));
   GPIO.enable_w1tc = (1UL << SERVO_PIN);
+
+  if (!expectReply) {
+    // Broadcast packets (e.g. SYNC_WRITE) have no servo reply; flush echo immediately
+    uart_flush_input(SERVO_UART);
+    return;
+  }
 
   // Discard exact self-echoed TX bytes (input buffer stays enabled so no 0x00 BREAK glitch)
   size_t echoed = 0;
@@ -144,7 +151,7 @@ size_t rxPacket(uint8_t* buf, size_t maxLen, uint32_t timeoutMs = 20) {
 bool pingServo(uint8_t id, uint8_t* outErr = nullptr) {
   uint8_t tx[6] = {0xFF, 0xFF, id, 0x02, INST_PING, 0x00};
   tx[5] = calcChecksum(tx, sizeof(tx));
-  txPacket(tx, sizeof(tx));
+  txPacket(tx, sizeof(tx), true);
 
   uint8_t rx[16];
   size_t n = rxPacket(rx, sizeof(rx), 15);
@@ -158,7 +165,7 @@ bool pingServo(uint8_t id, uint8_t* outErr = nullptr) {
 bool readRegisters(uint8_t id, uint8_t addr, uint8_t count, uint8_t* outData, uint8_t* outErr = nullptr) {
   uint8_t tx[8] = {0xFF, 0xFF, id, 0x04, INST_READ, addr, count, 0x00};
   tx[7] = calcChecksum(tx, sizeof(tx));
-  txPacket(tx, sizeof(tx));
+  txPacket(tx, sizeof(tx), true);
 
   uint8_t rx[64];
   size_t n = rxPacket(rx, sizeof(rx), 25);
@@ -173,7 +180,7 @@ bool readRegisters(uint8_t id, uint8_t addr, uint8_t count, uint8_t* outData, ui
 bool writeReg1(uint8_t id, uint8_t addr, uint8_t val, uint8_t* outErr = nullptr) {
   uint8_t tx[8] = {0xFF, 0xFF, id, 0x04, INST_WRITE, addr, val, 0x00};
   tx[7] = calcChecksum(tx, sizeof(tx));
-  txPacket(tx, sizeof(tx));
+  txPacket(tx, sizeof(tx), true);
 
   uint8_t rx[16];
   size_t n = rxPacket(rx, sizeof(rx), 20);
@@ -196,7 +203,7 @@ bool writePosEx(uint8_t id, uint16_t position, uint16_t speed = 1500, uint8_t ac
     0x00
   };
   tx[13] = calcChecksum(tx, sizeof(tx));
-  txPacket(tx, sizeof(tx));
+  txPacket(tx, sizeof(tx), true);
 
   uint8_t rx[16];
   size_t n = rxPacket(rx, sizeof(rx), 20);
@@ -207,7 +214,8 @@ bool writePosEx(uint8_t id, uint16_t position, uint16_t speed = 1500, uint8_t ac
   return false;
 }
 
-bool syncWritePosEx(const uint8_t* ids, size_t count, uint16_t position, uint16_t speed = 1500, uint8_t acc = 50) {
+bool syncWritePositions(const uint8_t* ids, const uint16_t* positions, size_t count,
+                        uint16_t speed = 1500, uint8_t acc = 50) {
   if (count == 0 || count > 20) return false;
   uint8_t tx[8 + 20 * 8];
   size_t totalLen = 8 + count * 8;
@@ -223,15 +231,15 @@ bool syncWritePosEx(const uint8_t* ids, size_t count, uint16_t position, uint16_
   for (size_t i = 0; i < count; ++i) {
     tx[p++] = ids[i];
     tx[p++] = acc;
-    tx[p++] = static_cast<uint8_t>(position & 0xFF);
-    tx[p++] = static_cast<uint8_t>((position >> 8) & 0xFF);
+    tx[p++] = static_cast<uint8_t>(positions[i] & 0xFF);
+    tx[p++] = static_cast<uint8_t>((positions[i] >> 8) & 0xFF);
     tx[p++] = 0x00;
     tx[p++] = 0x00;
     tx[p++] = static_cast<uint8_t>(speed & 0xFF);
     tx[p++] = static_cast<uint8_t>((speed >> 8) & 0xFF);
   }
   tx[totalLen - 1] = calcChecksum(tx, totalLen);
-  txPacket(tx, totalLen);
+  txPacket(tx, totalLen, false);
   return true;
 }
 
@@ -261,26 +269,38 @@ float stepsToDegCentered(int steps) {
 // -------------------- USB Serial Command Parser --------------------
 
 void printHelp() {
-  Serial.println("Commands (centered degrees: -180..+180, 0 deg = step 2048):");
-  Serial.println("  scan [start] [end]                   - Scan servo IDs (default 0..20)");
-  Serial.println("  ping <id>                            - Ping servo & print model number");
-  Serial.println("  id <old_id> <new_id>                 - Change servo ID (0..252)");
-  Serial.println("  move <id> <deg> [speed] [acc]        - Move servo to angle (-180..+180)");
-  Serial.println("  pos <id> <step> [speed] [acc]        - Move servo to raw step (0..4095)");
-  Serial.println("  sync <id1,id2,...> <deg> [spd] [acc] - Move chained servos together");
-  Serial.println("  read <id>                            - Read live telemetry");
-  Serial.println("  torque <id> <0|1>                    - Torque off (0) or on (1)");
-  Serial.println("  zero <id>                            - Calibrate current position as 0 deg (2048)");
-  Serial.println("  baud <rate>                          - Set servo bus baud rate");
+  Serial.println("Commands (centered degrees: -180..+180, 0 deg = step 2048; speed=0/acc=0 = max):");
+  Serial.println("  scan [start] [end]                        - Scan servo IDs (default 0..20)");
+  Serial.println("  ping <id>                                 - Ping servo & print model number");
+  Serial.println("  id <old_id> <new_id>                      - Change servo ID (0..252)");
+  Serial.println("  move <id> <deg> [speed] [acc]             - Move servo to angle (-180..+180)");
+  Serial.println("  pos <id> <step> [speed] [acc]             - Move servo to raw step (0..4095)");
+  Serial.println("  sync <id:deg> [id:deg ...] [speed] [acc]  - Move servos to per-ID angles in 1 packet");
+  Serial.println("  sync <id1,id2,...> <deg> [speed] [acc]    - Move servos to same angle in 1 packet");
+  Serial.println("  read <id[,id2,...]>                       - Read live telemetry");
+  Serial.println("  torque <id> <0|1>                         - Torque off (0) or on (1)");
+  Serial.println("  zero <id>                                 - Calibrate current position as 0 deg (2048)");
+  Serial.println("  baud <rate>                               - Set servo bus baud rate");
   Serial.println("OK");
 }
 
+bool parseIdDegPair(const char* token, uint8_t* outId, uint16_t* outStep) {
+  const char* colon = strchr(token, ':');
+  if (!colon) return false;
+  int id = atoi(token);
+  float deg = atof(colon + 1);
+  if (id < 0 || id > 252) return false;
+  if (deg < -180.0f || deg > 180.0f) return false;
+  *outId = static_cast<uint8_t>(id);
+  *outStep = static_cast<uint16_t>(degToStepsCentered(deg));
+  return true;
+}
+
 void handleCommand(char* line) {
-  // Tokenize whitespace-separated args
-  char* argv[8];
+  char* argv[28];
   int argc = 0;
   char* tok = strtok(line, " \t\r\n");
-  while (tok && argc < 8) {
+  while (tok && argc < 28) {
     argv[argc++] = tok;
     tok = strtok(nullptr, " \t\r\n");
   }
@@ -412,52 +432,98 @@ void handleCommand(char* line) {
   }
 
   if (strcasecmp(cmd, "sync") == 0) {
-    if (argc < 3) { Serial.println("ERR usage: sync <id1,id2,...> <deg> [speed] [acc]"); return; }
-    uint8_t ids[20];
-    size_t count = 0;
-    char* p = argv[1];
-    while (p && *p && count < 20) {
-      int v = atoi(p);
-      if (v < 0 || v > 252) { Serial.println("ERR ID must be 0..252"); return; }
-      ids[count++] = static_cast<uint8_t>(v);
-      char* comma = strchr(p, ',');
-      p = comma ? (comma + 1) : nullptr;
+    if (argc < 2) {
+      Serial.println("ERR usage: sync <id:deg> [id:deg ...] [speed] [acc]  OR  sync <id1,id2> <deg> [speed] [acc]");
+      return;
     }
-    if (count == 0) { Serial.println("ERR no valid IDs"); return; }
-    float deg = atof(argv[2]);
-    int speed = (argc >= 4) ? atoi(argv[3]) : 1500;
-    int acc   = (argc >= 5) ? atoi(argv[4]) : 50;
-    if (deg < -180.0f || deg > 180.0f) { Serial.println("ERR deg must be -180..+180"); return; }
-    int step = degToStepsCentered(deg);
-    syncWritePosEx(ids, count, static_cast<uint16_t>(step),
-                   static_cast<uint16_t>(speed), static_cast<uint8_t>(acc));
-    Serial.printf("Sync moved %u servo(s) -> %+.1f deg (step %d) [speed=%d acc=%d]\n",
-                  static_cast<unsigned>(count), deg, step, speed, acc);
+    uint8_t  ids[20];
+    uint16_t steps[20];
+    size_t   count = 0;
+    int speed = 1500;
+    int acc   = 50;
+
+    if (strchr(argv[1], ':') != nullptr) {
+      // Per-ID mode: sync 1:10 2:-20 3:45 [speed] [acc]  (or comma-separated 1:10,2:-20)
+      int idx = 1;
+      while (idx < argc && strchr(argv[idx], ':') != nullptr) {
+        char* p = argv[idx];
+        while (p && *p && count < 20) {
+          char* comma = strchr(p, ',');
+          if (comma) *comma = '\0';
+          if (!parseIdDegPair(p, &ids[count], &steps[count])) {
+            Serial.printf("ERR invalid id:deg pair '%s' (id 0..252, deg -180..+180)\n", p);
+            return;
+          }
+          ++count;
+          p = comma ? (comma + 1) : nullptr;
+        }
+        ++idx;
+      }
+      if (idx < argc) speed = atoi(argv[idx++]);
+      if (idx < argc) acc   = atoi(argv[idx++]);
+    } else {
+      // Shared-angle mode: sync 1,2,3 45 [speed] [acc]
+      if (argc < 3) { Serial.println("ERR usage: sync <id1,id2,...> <deg> [speed] [acc]"); return; }
+      float deg = atof(argv[2]);
+      if (deg < -180.0f || deg > 180.0f) { Serial.println("ERR deg must be -180..+180"); return; }
+      uint16_t step = static_cast<uint16_t>(degToStepsCentered(deg));
+      if (argc >= 4) speed = atoi(argv[3]);
+      if (argc >= 5) acc   = atoi(argv[4]);
+
+      char* p = argv[1];
+      while (p && *p && count < 20) {
+        int v = atoi(p);
+        if (v < 0 || v > 252) { Serial.println("ERR ID must be 0..252"); return; }
+        ids[count] = static_cast<uint8_t>(v);
+        steps[count] = step;
+        ++count;
+        char* comma = strchr(p, ',');
+        p = comma ? (comma + 1) : nullptr;
+      }
+    }
+
+    if (count == 0) { Serial.println("ERR no valid servos specified"); return; }
+    syncWritePositions(ids, steps, count, static_cast<uint16_t>(speed), static_cast<uint8_t>(acc));
+    Serial.printf("Sync %u servo(s) [speed=%d acc=%d]:", static_cast<unsigned>(count), speed, acc);
+    for (size_t i = 0; i < count; ++i) {
+      Serial.printf(" %u:%+.1f(%u)", ids[i], stepsToDegCentered(steps[i]), steps[i]);
+    }
+    Serial.println();
     Serial.println("OK");
     return;
   }
 
   if (strcasecmp(cmd, "read") == 0) {
-    if (argc < 2) { Serial.println("ERR usage: read <id>"); return; }
-    int id = atoi(argv[1]);
-    if (id < 0 || id > 252) { Serial.println("ERR ID must be 0..252"); return; }
-    uint8_t data[15];
-    uint8_t err = 0;
-    if (!readRegisters(static_cast<uint8_t>(id), REG_PRESENT_POS, sizeof(data), data, &err)) {
-      Serial.printf("ERR read failed for ID %d\n", id);
-      return;
-    }
-    int16_t pos  = decodeSignMagnitude(static_cast<uint16_t>(data[0] | (data[1] << 8)), 15);
-    int16_t spd  = decodeSignMagnitude(static_cast<uint16_t>(data[2] | (data[3] << 8)), 15);
-    int16_t load = decodeSignMagnitude(static_cast<uint16_t>(data[4] | (data[5] << 8)), 10);
-    float   v    = data[6] * 0.1f;
-    uint8_t t    = data[7];
-    uint8_t mov  = data[10];
-    float   mA   = static_cast<uint16_t>(data[13] | (data[14] << 8)) * 6.5f;
+    if (argc < 2) { Serial.println("ERR usage: read <id[,id2,...]>"); return; }
+    bool anyFail = false;
+    for (int argi = 1; argi < argc; ++argi) {
+      char* p = argv[argi];
+      while (p && *p) {
+        int id = atoi(p);
+        char* comma = strchr(p, ',');
+        p = comma ? (comma + 1) : nullptr;
+        if (id < 0 || id > 252) { Serial.println("ERR ID must be 0..252"); return; }
 
-    Serial.printf("ID=%d | Pos=%d (%+.1f deg) | Spd=%d | Load=%d | V=%.1fV | T=%uC | I=%.0fmA | Mov=%u | Err=0x%02X\n",
-                  id, pos, stepsToDegCentered(pos), spd, load, v, t, mA, mov, err);
-    Serial.println("OK");
+        uint8_t data[15];
+        uint8_t err = 0;
+        if (!readRegisters(static_cast<uint8_t>(id), REG_PRESENT_POS, sizeof(data), data, &err)) {
+          Serial.printf("ID=%d | READ_ERR\n", id);
+          anyFail = true;
+          continue;
+        }
+        int16_t pos  = decodeSignMagnitude(static_cast<uint16_t>(data[0] | (data[1] << 8)), 15);
+        int16_t spd  = decodeSignMagnitude(static_cast<uint16_t>(data[2] | (data[3] << 8)), 15);
+        int16_t load = decodeSignMagnitude(static_cast<uint16_t>(data[4] | (data[5] << 8)), 10);
+        float   v    = data[6] * 0.1f;
+        uint8_t t    = data[7];
+        uint8_t mov  = data[10];
+        float   mA   = static_cast<uint16_t>(data[13] | (data[14] << 8)) * 6.5f;
+
+        Serial.printf("ID=%d | Pos=%d (%+.1f deg) | Spd=%d | Load=%d | V=%.1fV | T=%uC | I=%.0fmA | Mov=%u | Err=0x%02X\n",
+                      id, pos, stepsToDegCentered(pos), spd, load, v, t, mA, mov, err);
+      }
+    }
+    Serial.println(anyFail ? "ERR one or more reads failed" : "OK");
     return;
   }
 
@@ -503,7 +569,7 @@ void handleCommand(char* line) {
 
 void setup() {
   Serial.begin(115200);
-  delay(800);
+  delay(200);
   initSingleWireUart(DEFAULT_SERVO_BAUD);
   Serial.println("READY ESP32-S3 ST3215 Controller (GPIO17 @ 1000000 baud). Type 'help' for commands.");
 }

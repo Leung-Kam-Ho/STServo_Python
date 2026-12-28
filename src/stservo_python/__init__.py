@@ -2,8 +2,18 @@ import argparse
 from serial.tools import list_ports
 
 from .config import get_baudrate, get_half_duplex_echo, get_port, load_dotenv
+from .esp32 import ESP32ServoClient, ESP32ServoError, resolve_esp32_port
 
-__all__ = ["get_baudrate", "get_half_duplex_echo", "get_port", "load_dotenv", "main"]
+__all__ = [
+    "ESP32ServoClient",
+    "ESP32ServoError",
+    "get_baudrate",
+    "get_half_duplex_echo",
+    "get_port",
+    "load_dotenv",
+    "main",
+    "resolve_esp32_port",
+]
 
 
 def _is_usb_port(port) -> bool:
