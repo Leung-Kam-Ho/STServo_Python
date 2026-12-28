@@ -100,15 +100,26 @@ Flash [examples/esp32_s3/st3215_esp32s3/st3215_esp32s3.ino](examples/esp32_s3/st
 
 | Command | Description |
 | --- | --- |
+| `uv run python examples/esp32_s3/cli.py shell` | Persistent low-latency interactive session (keeps USB open for `< 2 ms` commands) |
 | `uv run python examples/esp32_s3/cli.py scan` | Scan servo IDs `0..20` (add `--start 0 --end 252` for full scan) |
 | `uv run python examples/esp32_s3/cli.py ping 1` | Ping servo ID `1` and print model number |
 | `uv run python examples/esp32_s3/cli.py change-id --from 1 --to 2` | Change a servo's ID (unlocks & re-locks EPROM + verifies) |
-| `uv run python examples/esp32_s3/cli.py move --ids 1 --deg -10` | Move servo ID `1` to centered angle (`-180°..+180°`, `0° = step 2048`) |
-| `uv run python examples/esp32_s3/cli.py move --ids 1 2 3 --deg 45` | Sync-move multiple daisy-chained servos together |
+| `uv run python examples/esp32_s3/cli.py move --ids 1 --deg -10` | Move servo ID `1` to centered angle (`-180°..+180°`, `0° = step 2048`; `--speed 0 --acc 0` = max) |
+| `uv run python examples/esp32_s3/cli.py sync 1:10 2:-20 3:45 --speed 0 --acc 0` | Move multiple chained servos to **individual** angles simultaneously in one `0.32 ms` packet |
 | `uv run python examples/esp32_s3/cli.py pos --id 1 --step 2048` | Move servo to a raw step (`0..4095`) |
-| `uv run python examples/esp32_s3/cli.py read 1` | Read live position, degrees, speed, load, voltage, temp, and current |
+| `uv run python examples/esp32_s3/cli.py read 1 2 3` | Read live position, degrees, speed, load, voltage, temp, and current for one or more IDs |
 | `uv run python examples/esp32_s3/cli.py torque 1 off` | Disable (`off`) or enable (`on`) servo torque |
 | `uv run python examples/esp32_s3/cli.py zero 1` | Calibrate current shaft position as `0°` (step `2048`) |
+
+For high-frequency Python control loops without spawning CLI processes:
+
+```python
+from stservo_python import ESP32ServoClient
+
+with ESP32ServoClient() as bus:
+    bus.sync({1: 10, 2: -20, 3: 45}, speed=0, acc=0)
+    print(bus.read(1, 2, 3))
+```
 
 ## Using the SDK in Your Own Code
 

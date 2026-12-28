@@ -2,68 +2,40 @@
 """Send ST3215 commands from your Mac to the ESP32-S3 controller over USB Serial.
 
 Uses ESP32_PORT (or falls back to STSERVO_PORT) from .env, or pass --port.
+For instant (<2 ms) multi-command control without re-opening USB, run `cli.py shell`
+or import `ESP32ServoClient` from `stservo_python`.
 """
 
 import argparse
-import os
 import sys
 import time
-import serial
 
-from stservo_python.config import load_dotenv
-
-
-def resolve_esp32_port(cli_port: str | None) -> str:
-    if cli_port:
-        return cli_port
-    load_dotenv()
-    port = (os.environ.get("ESP32_PORT") or os.environ.get("STSERVO_PORT") or "").strip()
-    if not port:
-        sys.exit(
-            "No ESP32 serial port configured.\n"
-            "1. Run `uv run list-ports --usb-only` to find your ESP32-S3 port (e.g. /dev/cu.usbmodem5101).\n"
-            "2. Set `ESP32_PORT=/dev/cu.usbmodem...` in .env or pass `--port /dev/cu.usbmodem...`."
-        )
-    return port
+from stservo_python import ESP32ServoClient, ESP32ServoError
 
 
-def send_command(port: str, command: str, timeout: float = 5.0) -> int:
-    with serial.Serial(port, 115200, timeout=0.2) as ser:
-        # Enable DTR for native USB CDC output, keep RTS low to avoid holding reset
-        ser.dtr = True
-        ser.rts = False
-        time.sleep(0.05)
-        ser.reset_input_buffer()
-
-        ser.write((command.strip() + "\n").encode("utf-8"))
-        ser.flush()
-
-        deadline = time.monotonic() + timeout
-        got_any = False
-        while time.monotonic() < deadline:
-            raw = ser.readline()
-            if not raw:
-                continue
-            line = raw.decode("utf-8", errors="replace").strip()
-            if not line:
-                continue
-            got_any = True
-            if line == "OK":
-                return 0
-            if line.startswith("ERR"):
-                print(line, file=sys.stderr)
-                return 1
-            print(line)
-
-        if not got_any:
-            print(
-                f"No response from ESP32-S3 on {port}. "
-                "Verify the sketch is flashed and USB CDC On Boot is Enabled.",
-                file=sys.stderr,
-            )
-        else:
-            print("Timed out waiting for OK/ERR from ESP32-S3.", file=sys.stderr)
-        return 1
+def run_shell(client: ESP32ServoClient) -> int:
+    print(f"Connected to ESP32-S3 on {client.port} (persistent low-latency session).")
+    print("Type commands like: sync 1:10 2:-20 3:45 0 0 | read 1,2,3 | scan | help | quit")
+    while True:
+        try:
+            line = input("esp32> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not line:
+            continue
+        if line.lower() in ("quit", "exit", "q"):
+            return 0
+        t0 = time.perf_counter()
+        try:
+            timeout = 10.0 if line.lower().startswith("scan") else 5.0
+            lines = client.send(line, timeout=timeout)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            for out in lines:
+                print(out)
+            print(f"OK ({dt_ms:.1f} ms)")
+        except ESP32ServoError as exc:
+            print(exc, file=sys.stderr)
 
 
 def main() -> None:
@@ -72,6 +44,8 @@ def main() -> None:
     )
     parser.add_argument("--port", help="ESP32-S3 serial port (overrides ESP32_PORT in .env)")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("shell", help="Open a persistent low-latency interactive session (zero reconnect delay)")
 
     p_scan = sub.add_parser("scan", help="Scan servo IDs on the ESP32-S3 bus")
     p_scan.add_argument("--start", type=int, default=0, help="Start ID (default: 0)")
@@ -84,20 +58,25 @@ def main() -> None:
     p_id.add_argument("--from", dest="old_id", type=int, required=True, help="Current ID")
     p_id.add_argument("--to", dest="new_id", type=int, required=True, help="New ID")
 
-    p_move = sub.add_parser("move", help="Move one or more servos to a centered angle (-180..+180)")
+    p_move = sub.add_parser("move", help="Move one or more servos to the same centered angle (-180..+180)")
     p_move.add_argument("--ids", type=int, nargs="+", default=[1], help="Servo ID(s), e.g. --ids 1 2 3")
     p_move.add_argument("--deg", type=float, required=True, help="Centered angle in degrees (-180..+180)")
-    p_move.add_argument("--speed", type=int, default=1500, help="Speed in steps/s (default: 1500)")
-    p_move.add_argument("--acc", type=int, default=50, help="Acceleration 0-254 (default: 50)")
+    p_move.add_argument("--speed", type=int, default=1500, help="Speed in steps/s (0=max, default: 1500)")
+    p_move.add_argument("--acc", type=int, default=50, help="Acceleration 0-254 (0=instant, default: 50)")
+
+    p_sync = sub.add_parser("sync", help="Move multiple servos to individual angles in one packet (e.g. 1:10 2:-20 3:45)")
+    p_sync.add_argument("targets", nargs="+", help="id:deg pairs, e.g. 1:10 2:-20 3:45")
+    p_sync.add_argument("--speed", type=int, default=1500, help="Speed in steps/s (0=max, default: 1500)")
+    p_sync.add_argument("--acc", type=int, default=50, help="Acceleration 0-254 (0=instant, default: 50)")
 
     p_pos = sub.add_parser("pos", help="Move a servo to a raw step (0..4095)")
     p_pos.add_argument("--id", type=int, default=1, help="Servo ID (default: 1)")
     p_pos.add_argument("--step", type=int, required=True, help="Raw step (0..4095)")
-    p_pos.add_argument("--speed", type=int, default=1500, help="Speed in steps/s (default: 1500)")
-    p_pos.add_argument("--acc", type=int, default=50, help="Acceleration 0-254 (default: 50)")
+    p_pos.add_argument("--speed", type=int, default=1500, help="Speed in steps/s (0=max, default: 1500)")
+    p_pos.add_argument("--acc", type=int, default=50, help="Acceleration 0-254 (0=instant, default: 50)")
 
-    p_read = sub.add_parser("read", help="Read live telemetry from a servo")
-    p_read.add_argument("id", type=int, nargs="?", default=1, help="Servo ID (default: 1)")
+    p_read = sub.add_parser("read", help="Read live telemetry from one or more servos")
+    p_read.add_argument("ids", type=int, nargs="*", default=[1], help="Servo ID(s) (default: 1)")
 
     p_torque = sub.add_parser("torque", help="Enable or disable servo torque")
     p_torque.add_argument("id", type=int, help="Servo ID")
@@ -110,37 +89,49 @@ def main() -> None:
     p_raw.add_argument("text", nargs="+", help="Command words, e.g. help")
 
     args = parser.parse_args()
-    port = resolve_esp32_port(args.port)
 
-    timeout = 5.0
-    if args.cmd == "scan":
-        line = f"scan {args.start} {args.end}"
-        timeout = max(5.0, (args.end - args.start + 1) * 0.03 + 2.0)
-    elif args.cmd == "ping":
-        line = f"ping {args.id}"
-    elif args.cmd == "change-id":
-        line = f"id {args.old_id} {args.new_id}"
-    elif args.cmd == "move":
-        if len(args.ids) == 1:
-            line = f"move {args.ids[0]} {args.deg} {args.speed} {args.acc}"
-        else:
-            id_csv = ",".join(str(i) for i in args.ids)
-            line = f"sync {id_csv} {args.deg} {args.speed} {args.acc}"
-    elif args.cmd == "pos":
-        line = f"pos {args.id} {args.step} {args.speed} {args.acc}"
-    elif args.cmd == "read":
-        line = f"read {args.id}"
-    elif args.cmd == "torque":
-        val = 1 if args.state in ("on", "1") else 0
-        line = f"torque {args.id} {val}"
-    elif args.cmd == "zero":
-        line = f"zero {args.id}"
-    elif args.cmd == "raw":
-        line = " ".join(args.text)
-    else:
+    try:
+        with ESP32ServoClient(port=args.port) as client:
+            if args.cmd == "shell":
+                sys.exit(run_shell(client))
+
+            if args.cmd == "scan":
+                lines = client.scan(args.start, args.end)
+            elif args.cmd == "ping":
+                lines = client.ping(args.id)
+            elif args.cmd == "change-id":
+                lines = client.change_id(args.old_id, args.new_id)
+            elif args.cmd == "move":
+                if len(args.ids) == 1:
+                    lines = client.move(args.ids[0], args.deg, args.speed, args.acc)
+                else:
+                    lines = client.sync([(sid, args.deg) for sid in args.ids], args.speed, args.acc)
+            elif args.cmd == "sync":
+                pairs: list[tuple[int, float]] = []
+                for item in args.targets:
+                    if ":" not in item:
+                        sys.exit(f"Error: expected id:deg pair (got {item!r}), e.g. 1:10 2:-20 3:45")
+                    sid_s, deg_s = item.split(":", 1)
+                    pairs.append((int(sid_s), float(deg_s)))
+                lines = client.sync(pairs, args.speed, args.acc)
+            elif args.cmd == "pos":
+                lines = client.pos(args.id, args.step, args.speed, args.acc)
+            elif args.cmd == "read":
+                lines = client.read(*args.ids)
+            elif args.cmd == "torque":
+                lines = client.torque(args.id, args.state in ("on", "1"))
+            elif args.cmd == "zero":
+                lines = client.zero(args.id)
+            elif args.cmd == "raw":
+                lines = client.send(" ".join(args.text))
+            else:
+                sys.exit(1)
+
+            for out in lines:
+                print(out)
+    except ESP32ServoError as exc:
+        print(exc, file=sys.stderr)
         sys.exit(1)
-
-    sys.exit(send_command(port, line, timeout=timeout))
 
 
 if __name__ == "__main__":
