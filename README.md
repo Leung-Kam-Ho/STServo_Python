@@ -114,6 +114,7 @@ Both boards speak the exact same USB protocol. Set `ESP32_PORT=/dev/cu.usbmodemX
 | `uv run python examples/esp32_s3/cli.py read 1 2 3` | Read live position, degrees, speed, load, voltage, temp, and current for one or more IDs |
 | `uv run python examples/esp32_s3/cli.py torque 1 off` | Disable (`off`) or enable (`on`) servo torque |
 | `uv run python examples/esp32_s3/cli.py zero 1` | Calibrate current shaft position as `0°` (step `2048`) |
+| `uv run python examples/esp32_s3/cli.py stress --ids 1 2 3 --count 50` | Run repeated `ping` + `read` reliability & latency stress test across chained servos |
 
 For high-frequency Python control loops without spawning CLI processes:
 

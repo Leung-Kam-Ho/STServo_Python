@@ -37,10 +37,14 @@
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
+#include "esp_timer.h"
+#include "hal/uart_ll.h"
 #include "soc/soc.h"
 #include "soc/gpio_reg.h"
 #include "soc/gpio_sig_map.h"
 #include "soc/gpio_struct.h"
+#include "soc/uart_struct.h"
 
 static constexpr uart_port_t SERVO_UART         = UART_NUM_1;
 static constexpr gpio_num_t  SERVO_PIN          = GPIO_NUM_21; // XIAO ESP32C3 D6 (TX), non-strapping
@@ -62,9 +66,33 @@ static constexpr uint8_t REG_PRESENT_POS   = 56; // 56..70 = 15 bytes
 static char cmdBuf[256];
 static size_t cmdLen = 0;
 
+static portMUX_TYPE servoMux = portMUX_INITIALIZER_UNLOCKED;
+static int currentServoBaud = DEFAULT_SERVO_BAUD;
+static bool rxHasPeek = false;
+static uint8_t rxPeekByte = 0;
+
+static constexpr uint8_t  DEFAULT_RETRIES   = 3;
+static constexpr uint8_t  SCAN_RETRIES      = 2;
+static constexpr uint32_t RETRY_PAUSE_US    = 1500;
+
 // -------------------- Low-Level Single-Pin UART1 --------------------
 
+void clearRxState() {
+  rxHasPeek = false;
+  uart_flush_input(SERVO_UART);
+}
+
+bool readServoByte(uint8_t* outByte, TickType_t ticksToWait) {
+  if (rxHasPeek) {
+    *outByte = rxPeekByte;
+    rxHasPeek = false;
+    return true;
+  }
+  return uart_read_bytes(SERVO_UART, outByte, 1, ticksToWait) == 1;
+}
+
 void initSingleWireUart(int baud = DEFAULT_SERVO_BAUD) {
+  currentServoBaud = baud;
   uart_config_t cfg = {};
   cfg.baud_rate           = baud;
   cfg.data_bits           = UART_DATA_8_BITS;
@@ -76,6 +104,9 @@ void initSingleWireUart(int baud = DEFAULT_SERVO_BAUD) {
 
   ESP_ERROR_CHECK(uart_driver_install(SERVO_UART, 512, 0, 0, nullptr, 0));
   ESP_ERROR_CHECK(uart_param_config(SERVO_UART, &cfg));
+  // Deliver short status packets & TX echo promptly (~20 us timeout at 1 Mbps)
+  uart_set_rx_full_threshold(SERVO_UART, 6);
+  uart_set_rx_timeout(SERVO_UART, 2);
 
   gpio_reset_pin(SERVO_PIN);
   gpio_set_pull_mode(SERVO_PIN, GPIO_PULLUP_ONLY);
@@ -97,27 +128,64 @@ uint8_t calcChecksum(const uint8_t* pkt, size_t len) {
 }
 
 void txPacket(const uint8_t* pkt, size_t len, bool expectReply = true) {
-  uart_flush_input(SERVO_UART);
+  uart_dev_t* hw = UART_LL_GET_HW(SERVO_UART);
+  clearRxState();
 
-  // Enable push-pull TX driver for the duration of the packet, then immediately tri-state
-  REG_WRITE(GPIO_ENABLE_W1TS_REG, 1UL << SERVO_PIN);
-  uart_write_bytes(SERVO_UART, reinterpret_cast<const char*>(pkt), len);
-  uart_wait_tx_done(SERVO_UART, pdMS_TO_TICKS(10));
-  REG_WRITE(GPIO_ENABLE_W1TC_REG, 1UL << SERVO_PIN);
+  if (len <= 120 && currentServoBaud >= 500000) {
+    // Deterministic sub-microsecond TX->RX turnaround inside a brief critical section
+    // (6..32 bytes at 1 Mbps = 60..320 us; prevents FreeRTOS/USB ISR jitter before tri-stating)
+    portENTER_CRITICAL(&servoMux);
+    REG_WRITE(GPIO_ENABLE_W1TS_REG, 1UL << SERVO_PIN);
+    uart_ll_write_txfifo(hw, pkt, len);
+    int64_t t0 = esp_timer_get_time();
+    while (!uart_ll_is_tx_idle(hw) && (esp_timer_get_time() - t0) < 3000) {
+      // Busy-wait until TX FIFO empty and TX FSM returns to IDLE (last stop bit sent)
+    }
+    REG_WRITE(GPIO_ENABLE_W1TC_REG, 1UL << SERVO_PIN);
+    portEXIT_CRITICAL(&servoMux);
+  } else {
+    // Larger packets or slower baud rates: tight-poll HW TX idle without long IRQ masking
+    REG_WRITE(GPIO_ENABLE_W1TS_REG, 1UL << SERVO_PIN);
+    uart_write_bytes(SERVO_UART, reinterpret_cast<const char*>(pkt), len);
+    int64_t t0 = esp_timer_get_time();
+    while (!uart_ll_is_tx_idle(hw) && (esp_timer_get_time() - t0) < 25000) {
+      // Poll until last stop bit physically leaves D6 (GPIO 21)
+    }
+    REG_WRITE(GPIO_ENABLE_W1TC_REG, 1UL << SERVO_PIN);
+  }
 
   if (!expectReply) {
-    // Broadcast packets (e.g. SYNC_WRITE) have no servo reply; flush echo immediately
-    uart_flush_input(SERVO_UART);
+    // Broadcast packets (e.g. SYNC_WRITE) have no servo reply; let RX ISR drain HW FIFO then flush
+    esp_rom_delay_us(20);
+    clearRxState();
     return;
   }
 
-  // Discard exact self-echoed TX bytes (input buffer stays enabled so no 0x00 BREAK glitch)
-  size_t echoed = 0;
-  uint32_t start = micros();
-  while (echoed < len && (micros() - start) < 4000) {
+  // Match and discard ONLY the transmitted TX echo bytes; never swallow a servo 0xFF header
+  size_t matched = 0;
+  int64_t echoWindowUs = (static_cast<int64_t>(len) * 10000000LL) / currentServoBaud + 2000LL;
+  int64_t echoDeadline = esp_timer_get_time() + echoWindowUs;
+  while (matched < len && esp_timer_get_time() < echoDeadline) {
     uint8_t b = 0;
-    if (uart_read_bytes(SERVO_UART, &b, 1, 0) == 1) {
-      ++echoed;
+    if (uart_read_bytes(SERVO_UART, &b, 1, 0) != 1) {
+      continue;
+    }
+    if (b == pkt[matched]) {
+      ++matched;
+    } else if (matched == 0) {
+      // Leading pre-echo noise byte (not 0xFF); discard and keep waiting for pkt[0]
+      continue;
+    } else if (matched == 1) {
+      // Stray 0xFF followed by non-0xFF noise; reset so we still match pkt[0..1]
+      matched = 0;
+    } else if (matched == 2 && b == 0xFF) {
+      // Extra leading 0xFF before pkt's 0xFF 0xFF <id>; stay aligned at matched == 2
+      continue;
+    } else {
+      // Echo diverged after header: push byte back so rxPacket() never misses a servo reply
+      rxPeekByte = b;
+      rxHasPeek = true;
+      break;
     }
   }
 }
@@ -128,22 +196,50 @@ size_t rxPacket(uint8_t* buf, size_t maxLen, uint32_t timeoutMs = 20) {
 
   while (millis() - start < timeoutMs) {
     uint8_t b = 0;
-    if (uart_read_bytes(SERVO_UART, &b, 1, pdMS_TO_TICKS(1)) <= 0) continue;
+    if (!readServoByte(&b, pdMS_TO_TICKS(1))) continue;
 
-    if (idx == 0) { if (b == 0xFF) buf[idx++] = b; continue; }
-    if (idx == 1) { if (b == 0xFF) buf[idx++] = b; else idx = 0; continue; }
-    if (idx >= maxLen) break;
+    if (idx == 0) {
+      if (b == 0xFF) buf[idx++] = b;
+      continue;
+    }
+    if (idx == 1) {
+      if (b == 0xFF) buf[idx++] = b;
+      else idx = 0;
+      continue;
+    }
+    if (idx == 2) {
+      if (b == 0xFF) {
+        // Noise 0xFF preceded real 0xFF 0xFF <id>; keep header synced at idx == 2
+        continue;
+      }
+      if (b > 0xFD) {
+        // 0xFE (broadcast) is never a valid status packet sender ID
+        idx = 0;
+        continue;
+      }
+    }
+    if (idx >= maxLen) {
+      idx = 0;
+      expectedLen = 0;
+      continue;
+    }
 
     buf[idx++] = b;
     if (idx == 4) {
       expectedLen = static_cast<size_t>(buf[3]) + 4;
       if (expectedLen < 6 || expectedLen > maxLen) {
-        idx = 0; expectedLen = 0;
+        idx = 0;
+        expectedLen = 0;
         continue;
       }
     }
     if (expectedLen > 0 && idx == expectedLen) {
-      return (buf[expectedLen - 1] == calcChecksum(buf, expectedLen)) ? expectedLen : 0;
+      if (buf[expectedLen - 1] == calcChecksum(buf, expectedLen)) {
+        return expectedLen;
+      }
+      // Checksum mismatch (e.g. synced on noise): resync and keep reading until timeout
+      idx = 0;
+      expectedLen = 0;
     }
   }
   return 0;
@@ -151,50 +247,75 @@ size_t rxPacket(uint8_t* buf, size_t maxLen, uint32_t timeoutMs = 20) {
 
 // -------------------- ST3215 Protocol Helpers --------------------
 
-bool pingServo(uint8_t id, uint8_t* outErr = nullptr) {
+bool pingServo(uint8_t id, uint8_t* outErr = nullptr, uint8_t maxAttempts = DEFAULT_RETRIES,
+               uint32_t timeoutMs = 15) {
   uint8_t tx[6] = {0xFF, 0xFF, id, 0x02, INST_PING, 0x00};
   tx[5] = calcChecksum(tx, sizeof(tx));
-  txPacket(tx, sizeof(tx), true);
 
-  uint8_t rx[16];
-  size_t n = rxPacket(rx, sizeof(rx), 15);
-  if (n >= 6 && rx[2] == id) {
-    if (outErr) *outErr = rx[4];
-    return true;
+  for (uint8_t attempt = 0; attempt < maxAttempts; ++attempt) {
+    if (attempt > 0) {
+      delayMicroseconds(RETRY_PAUSE_US);
+      clearRxState();
+    }
+    txPacket(tx, sizeof(tx), true);
+
+    uint8_t rx[16];
+    size_t n = rxPacket(rx, sizeof(rx), timeoutMs);
+    if (n >= 6 && rx[2] == id) {
+      if (outErr) *outErr = rx[4];
+      return true;
+    }
   }
   return false;
 }
 
-bool readRegisters(uint8_t id, uint8_t addr, uint8_t count, uint8_t* outData, uint8_t* outErr = nullptr) {
+bool readRegisters(uint8_t id, uint8_t addr, uint8_t count, uint8_t* outData,
+                   uint8_t* outErr = nullptr, uint8_t maxAttempts = DEFAULT_RETRIES) {
   uint8_t tx[8] = {0xFF, 0xFF, id, 0x04, INST_READ, addr, count, 0x00};
   tx[7] = calcChecksum(tx, sizeof(tx));
-  txPacket(tx, sizeof(tx), true);
 
-  uint8_t rx[64];
-  size_t n = rxPacket(rx, sizeof(rx), 25);
-  if (n == static_cast<size_t>(count + 6) && rx[2] == id) {
-    if (outErr) *outErr = rx[4];
-    memcpy(outData, &rx[5], count);
-    return true;
+  for (uint8_t attempt = 0; attempt < maxAttempts; ++attempt) {
+    if (attempt > 0) {
+      delayMicroseconds(RETRY_PAUSE_US);
+      clearRxState();
+    }
+    txPacket(tx, sizeof(tx), true);
+
+    uint8_t rx[64];
+    size_t n = rxPacket(rx, sizeof(rx), 20);
+    if (n == static_cast<size_t>(count + 6) && rx[2] == id) {
+      if (outErr) *outErr = rx[4];
+      memcpy(outData, &rx[5], count);
+      return true;
+    }
   }
   return false;
 }
 
-bool writeReg1(uint8_t id, uint8_t addr, uint8_t val, uint8_t* outErr = nullptr) {
+bool writeReg1(uint8_t id, uint8_t addr, uint8_t val, uint8_t* outErr = nullptr,
+               uint8_t maxAttempts = DEFAULT_RETRIES) {
   uint8_t tx[8] = {0xFF, 0xFF, id, 0x04, INST_WRITE, addr, val, 0x00};
   tx[7] = calcChecksum(tx, sizeof(tx));
-  txPacket(tx, sizeof(tx), true);
 
-  uint8_t rx[16];
-  size_t n = rxPacket(rx, sizeof(rx), 20);
-  if (n >= 6 && rx[2] == id) {
-    if (outErr) *outErr = rx[4];
-    return true;
+  for (uint8_t attempt = 0; attempt < maxAttempts; ++attempt) {
+    if (attempt > 0) {
+      delayMicroseconds(RETRY_PAUSE_US);
+      clearRxState();
+    }
+    txPacket(tx, sizeof(tx), true);
+
+    uint8_t rx[16];
+    size_t n = rxPacket(rx, sizeof(rx), 20);
+    if (n >= 6 && rx[2] == id) {
+      if (outErr) *outErr = rx[4];
+      return true;
+    }
   }
   return false;
 }
 
-bool writePosEx(uint8_t id, uint16_t position, uint16_t speed = 1500, uint8_t acc = 50, uint8_t* outErr = nullptr) {
+bool writePosEx(uint8_t id, uint16_t position, uint16_t speed = 1500, uint8_t acc = 50,
+                uint8_t* outErr = nullptr, uint8_t maxAttempts = DEFAULT_RETRIES) {
   uint8_t tx[14] = {
     0xFF, 0xFF, id, 0x0A, INST_WRITE, REG_ACC,
     acc,
@@ -206,13 +327,20 @@ bool writePosEx(uint8_t id, uint16_t position, uint16_t speed = 1500, uint8_t ac
     0x00
   };
   tx[13] = calcChecksum(tx, sizeof(tx));
-  txPacket(tx, sizeof(tx), true);
 
-  uint8_t rx[16];
-  size_t n = rxPacket(rx, sizeof(rx), 20);
-  if (n >= 6 && rx[2] == id) {
-    if (outErr) *outErr = rx[4];
-    return true;
+  for (uint8_t attempt = 0; attempt < maxAttempts; ++attempt) {
+    if (attempt > 0) {
+      delayMicroseconds(RETRY_PAUSE_US);
+      clearRxState();
+    }
+    txPacket(tx, sizeof(tx), true);
+
+    uint8_t rx[16];
+    size_t n = rxPacket(rx, sizeof(rx), 20);
+    if (n >= 6 && rx[2] == id) {
+      if (outErr) *outErr = rx[4];
+      return true;
+    }
   }
   return false;
 }
@@ -327,7 +455,7 @@ void handleCommand(char* line) {
     int found = 0;
     for (int id = startId; id <= endId; ++id) {
       uint8_t err = 0;
-      if (pingServo(static_cast<uint8_t>(id), &err)) {
+      if (pingServo(static_cast<uint8_t>(id), &err, SCAN_RETRIES, 8)) {
         uint16_t model = 0;
         readModel(static_cast<uint8_t>(id), &model);
         Serial.printf("FOUND ID=%d MODEL=%u ERR=0x%02X\n", id, model, err);
@@ -559,6 +687,7 @@ void handleCommand(char* line) {
     if (argc < 2) { Serial.println("ERR usage: baud <rate>"); return; }
     int rate = atoi(argv[1]);
     if (rate < 9600 || rate > 2000000) { Serial.println("ERR invalid baud rate"); return; }
+    currentServoBaud = rate;
     uart_set_baudrate(SERVO_UART, rate);
     Serial.printf("Servo bus baud set to %d\n", rate);
     Serial.println("OK");

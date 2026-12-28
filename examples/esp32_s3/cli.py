@@ -38,6 +38,53 @@ def run_shell(client: ESP32ServoClient) -> int:
             print(exc, file=sys.stderr)
 
 
+def run_stress(client: ESP32ServoClient, ids: list[int], count: int, mode: str) -> int:
+    print(f"Stress testing IDs {ids} ({count} iterations, mode={mode}) on {client.port}...")
+    ping_ok = ping_fail = 0
+    read_ok = read_fail = 0
+    ping_times: list[float] = []
+    read_times: list[float] = []
+    per_id_fail: dict[int, int] = {sid: 0 for sid in ids}
+
+    for i in range(1, count + 1):
+        if mode in ("ping", "both"):
+            for sid in ids:
+                t0 = time.perf_counter()
+                try:
+                    client.ping(sid)
+                    ping_ok += 1
+                    ping_times.append((time.perf_counter() - t0) * 1000.0)
+                except ESP32ServoError as exc:
+                    ping_fail += 1
+                    per_id_fail[sid] += 1
+                    print(f"[iter {i}/{count}] ping ID {sid} FAILED: {exc}", file=sys.stderr)
+
+        if mode in ("read", "both"):
+            t0 = time.perf_counter()
+            try:
+                client.read(*ids)
+                read_ok += 1
+                read_times.append((time.perf_counter() - t0) * 1000.0)
+            except ESP32ServoError as exc:
+                read_fail += 1
+                print(f"[iter {i}/{count}] read {ids} FAILED: {exc}", file=sys.stderr)
+
+    def fmt_stats(samples: list[float]) -> str:
+        if not samples:
+            return "n/a"
+        return f"min={min(samples):.2f}ms avg={sum(samples)/len(samples):.2f}ms max={max(samples):.2f}ms"
+
+    print("\n--- Stress Test Summary ---")
+    if mode in ("ping", "both"):
+        print(f"Ping: {ping_ok}/{ping_ok + ping_fail} ok ({ping_fail} failed) | {fmt_stats(ping_times)}")
+    if mode in ("read", "both"):
+        print(f"Read: {read_ok}/{read_ok + read_fail} ok ({read_fail} failed) | {fmt_stats(read_times)}")
+    if any(per_id_fail.values()):
+        print(f"Ping failures per ID: {per_id_fail}")
+
+    return 0 if (ping_fail == 0 and read_fail == 0) else 1
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Control ST3215 servos through an ESP32-S3 connected over USB."
@@ -88,12 +135,19 @@ def main() -> None:
     p_raw = sub.add_parser("raw", help="Send a raw command string directly to the ESP32-S3")
     p_raw.add_argument("text", nargs="+", help="Command words, e.g. help")
 
+    p_stress = sub.add_parser("stress", help="Run repeated ping/read stress test across chained servos")
+    p_stress.add_argument("--ids", type=int, nargs="+", default=[1, 2, 3], help="Servo IDs (default: 1 2 3)")
+    p_stress.add_argument("--count", type=int, default=50, help="Number of iterations (default: 50)")
+    p_stress.add_argument("--mode", choices=["ping", "read", "both"], default="both", help="What to test (default: both)")
+
     args = parser.parse_args()
 
     try:
         with ESP32ServoClient(port=args.port) as client:
             if args.cmd == "shell":
                 sys.exit(run_shell(client))
+            if args.cmd == "stress":
+                sys.exit(run_stress(client, args.ids, args.count, args.mode))
 
             if args.cmd == "scan":
                 lines = client.scan(args.start, args.end)
